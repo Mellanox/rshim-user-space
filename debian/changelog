@@ -1,3 +1,12 @@
+rshim (2.1.23) UNRELEASED; urgency=low
+
+  * rshim: Wait for space before flushing the BF3 USB boot tail (#467)
+  * rshim: Honor drop mode for software reset (#465)
+  * rpm: do not fail %preun if rshim is not running (#448) (#455)
+  * Fix PCIe NIC/DPU FW reset handshake stall when INTx is not delivered (#452)
+
+ -- Daniel Belaish <dbelaish@nvidia.com>  Wed, 02 Dec 2026 12:47:38 +0200
+
 rshim (2.1.22) UNRELEASED; urgency=low
 
   * Bug fix: Allow ownership transfer request from rshim_pcie_lf DROP_MODE (#400) (#444)
