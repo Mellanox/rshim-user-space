@@ -60,6 +60,12 @@ via the virtual console or network interface.
 %endif
 
 %changelog
+* Wed Dec 02 2026 Daniel Belaish <dbelaish@nvidia.com> - 2.1.23
+- rshim: Wait for space before flushing the BF3 USB boot tail (#467)
+- rshim: Honor drop mode for software reset (#465)
+- rpm: do not fail %%preun if rshim is not running (#448) (#455)
+- Fix PCIe NIC/DPU FW reset handshake stall when INTx is not delivered (#452)
+
 * Fri Oct 02 2026 Penghe Geng <pgeng@nvidia.com> - 2.1.22
 - Bug fix: Allow ownership transfer request from rshim_pcie_lf DROP_MODE (#400) (#444)
 - [AIVO][rshim 2.9.0] Misc read offset permits out-of-bounds read (#428) (#432)
