@@ -154,6 +154,11 @@ fi
 %{_datadir}/selinux/packages/rshim-fix.te
 
 %changelog
+* Wed Dec 02 2026 Daniel Belaish <dbelaish@nvidia.com> - 2.5.13
+- rshim: Wait for space before flushing the BF3 USB boot tail (#468)
+- rpm: do not fail %%preun if rshim is not running (#448) (#456)
+- Fix PCIe NIC/DPU FW reset handshake stall when INTx is not delivered (#453)
+
 * Fri Oct 02 2026 Penghe Geng <pgeng@nvidia.com> - 2.5.12
 - Bug fix: Allow ownership transfer request from rshim_pcie_lf DROP_MODE (#400) (#444)
 - [AIVO][rshim 2.9.0] Misc read offset permits out-of-bounds read (#428) (#432)
