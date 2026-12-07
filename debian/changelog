@@ -1,3 +1,10 @@
+rshim (2.5.14) UNRELEASED; urgency=low
+
+  * debian: derive runtime deps from ${shlibs:Depends} (RM #5256774)
+  * rshim: Honor drop mode for software reset (RM #5312802)
+
+ -- Penghe Geng <pgeng@nvidia.com>  Mon, 07 Dec 2026 16:14:10 -0500
+
 rshim (2.5.13) UNRELEASED; urgency=low
 
   * rshim: Wait for space before flushing the BF3 USB boot tail (#468)

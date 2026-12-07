@@ -68,6 +68,10 @@ via the virtual console or network interface.
 %endif
 
 %changelog
+* Mon Dec 07 2026 Penghe Geng <pgeng@nvidia.com> - 2.5.14
+- debian: derive runtime deps from ${shlibs:Depends} (RM #5256774)
+- rshim: Honor drop mode for software reset (RM #5312802)
+
 * Wed Dec 02 2026 Daniel Belaish <dbelaish@nvidia.com> - 2.5.13
 - rshim: Wait for space before flushing the BF3 USB boot tail (#468)
 - rpm: do not fail %%preun if rshim is not running (#448) (#456)
