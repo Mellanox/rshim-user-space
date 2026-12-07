@@ -123,6 +123,9 @@ fi
 %{_datadir}/selinux/packages/rshim-fix.te
 
 %changelog
+* Mon Dec 07 2026 Penghe Geng <pgeng@nvidia.com> - 2.1.24
+- Reduce CPU usage by polling optimization (RM #5237551)
+
 * Wed Dec 02 2026 Daniel Belaish <dbelaish@nvidia.com> - 2.1.23
 - rshim: Wait for space before flushing the BF3 USB boot tail (#467)
 - rshim: Honor drop mode for software reset (#465)
