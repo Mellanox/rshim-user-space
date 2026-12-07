@@ -1,3 +1,9 @@
+rshim (2.1.24) UNRELEASED; urgency=low
+
+  * Reduce CPU usage by polling optimization (RM #5237551)
+
+ -- Penghe Geng <pgeng@nvidia.com>  Mon, 07 Dec 2026 16:14:10 -0500
+
 rshim (2.1.23) UNRELEASED; urgency=low
 
   * rshim: Wait for space before flushing the BF3 USB boot tail (#467)
