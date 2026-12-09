@@ -277,6 +277,13 @@ static int bfdump(void)
       break;
     }
 
+    /*
+     * Bit 63 is the PCIe-rshim flag, not log data. ATF only stores
+     * bytes below 0x80, so drop the flag if the keepalive set it
+     * after the word was written.
+     */
+    value &= ~(1ULL << 63);
+
     rc = write(1, &value, sizeof(value));
     if (rc < 0) {
       printf("Failed to write: %m\n");
@@ -299,6 +306,20 @@ done:
   value = 0;
   rshim_rw(RSHIM_CHANNEL, scratchpad6_addr, &value,
            RSHIM_REG_SIZE_8B, false);
+
+  /*
+   * A timeout leaves dbg_cmd set. The PCIe keepalive skips SP6 while
+   * that command is set, so clear it the same way the signal path does.
+   */
+  if (!rshim_rw(RSHIM_CHANNEL, scratchpad3_addr,
+                &sp.word, RSHIM_REG_SIZE_8B, true) &&
+      !RSHIM_BAD_CTRL_REG(sp.word) &&
+      sp.dbg_cmd != RSH_DBG_CMD_NONE) {
+    sp.dbg_cmd = RSH_DBG_CMD_NONE;
+    sp.dpu_own = 1;
+    rshim_rw(RSHIM_CHANNEL, scratchpad3_addr,
+             &sp.word, RSHIM_REG_SIZE_8B, false);
+  }
 
   return rc;
 }
