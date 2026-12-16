@@ -786,22 +786,50 @@ static int rshim_pcie_mmap(rshim_pcie_t *dev, bool enable)
  * Check and set the pcie bit.
  * This function is called from timer callback since the pcie bit
  * could be cleared during ARM reset.
+ *
+ * bfdump borrows SP6 as a data register while SP3.dbg_cmd is set.
+ * Bit 63 is this flag. A USB bfdump on the BMC does not take this
+ * mutex, so SP3 and SP6 can change after they are sampled. ATF
+ * publishes a log word only after SP3 shows the command. Read SP6
+ * between two idle SP3 reads, then store that sample only if SP6 is
+ * still the same value. Otherwise the sample is dropped.
  */
 void rshim_pcie_check(rshim_backend_t *bd)
 {
   rshim_pcie_intr_info_t info = {.word = 0};
+  rshim_pcie_intr_info_t again = {.word = 0};
+  rsh_scratchpad3_t sp3 = {.word = 0};
   int rc;
 
   pthread_mutex_lock(&bd->mutex);
 
+  rc = bd->read_rshim(bd, RSHIM_CHANNEL, bd->regs->scratchpad3,
+                      &sp3.word, RSHIM_REG_SIZE_8B);
+  if (rc || RSHIM_BAD_CTRL_REG(sp3.word) ||
+      sp3.dbg_cmd != RSH_DBG_CMD_NONE)
+    goto out;
+
   rc = bd->read_rshim(bd, RSHIM_CHANNEL, bd->regs->scratchpad6,
                       &info.word, RSHIM_REG_SIZE_8B);
-  if (!rc && !RSHIM_BAD_CTRL_REG(info.word) && !info.pcie) {
-    info.pcie = 1;
-    bd->write_rshim(bd, RSHIM_CHANNEL, bd->regs->scratchpad6,
-                    info.word, RSHIM_REG_SIZE_8B);
-  }
+  if (rc || RSHIM_BAD_CTRL_REG(info.word) || info.pcie)
+    goto out;
 
+  rc = bd->read_rshim(bd, RSHIM_CHANNEL, bd->regs->scratchpad3,
+                      &sp3.word, RSHIM_REG_SIZE_8B);
+  if (rc || RSHIM_BAD_CTRL_REG(sp3.word) ||
+      sp3.dbg_cmd != RSH_DBG_CMD_NONE)
+    goto out;
+
+  rc = bd->read_rshim(bd, RSHIM_CHANNEL, bd->regs->scratchpad6,
+                      &again.word, RSHIM_REG_SIZE_8B);
+  if (rc || RSHIM_BAD_CTRL_REG(again.word) || again.word != info.word)
+    goto out;
+
+  info.pcie = 1;
+  bd->write_rshim(bd, RSHIM_CHANNEL, bd->regs->scratchpad6,
+                  info.word, RSHIM_REG_SIZE_8B);
+
+out:
   pthread_mutex_unlock(&bd->mutex);
 }
 
