@@ -60,6 +60,9 @@ via the virtual console or network interface.
 %endif
 
 %changelog
+* Mon Dec 21 2026 Penghe Geng <pgeng@nvidia.com> - 2.1.25
+- rshim_pcie: Clear stale reset state when scratchpad6 returns to idle (#481)
+
 * Mon Dec 07 2026 Penghe Geng <pgeng@nvidia.com> - 2.1.24
 - Reduce CPU usage by polling optimization (RM #5237551)
 

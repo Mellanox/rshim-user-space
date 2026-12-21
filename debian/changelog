@@ -1,3 +1,9 @@
+rshim (2.1.25) UNRELEASED; urgency=low
+
+  * rshim_pcie: Clear stale reset state when scratchpad6 returns to idle (#481)
+
+ -- Penghe Geng <pgeng@nvidia.com>  Mon, 21 Dec 2026 10:41:10 -0500
+
 rshim (2.1.24) UNRELEASED; urgency=low
 
   * Reduce CPU usage by polling optimization (RM #5237551)
