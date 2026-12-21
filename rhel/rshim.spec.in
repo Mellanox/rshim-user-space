@@ -68,6 +68,9 @@ via the virtual console or network interface.
 %endif
 
 %changelog
+* Mon Dec 21 2026 Penghe Geng <pgeng@nvidia.com> - 2.5.15
+- rshim_pcie: Clear stale reset state when scratchpad6 returns to idle (#482)
+
 * Mon Dec 07 2026 Penghe Geng <pgeng@nvidia.com> - 2.5.14
 - debian: derive runtime deps from ${shlibs:Depends} (RM #5256774)
 - rshim: Honor drop mode for software reset (RM #5312802)

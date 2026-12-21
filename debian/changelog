@@ -1,3 +1,9 @@
+rshim (2.5.15) UNRELEASED; urgency=low
+
+  * rshim_pcie: Clear stale reset state when scratchpad6 returns to idle (#482)
+
+ -- Penghe Geng <pgeng@nvidia.com>  Mon, 21 Dec 2026 10:51:50 -0500
+
 rshim (2.5.14) UNRELEASED; urgency=low
 
   * debian: derive runtime deps from ${shlibs:Depends} (RM #5256774)
