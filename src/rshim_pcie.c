@@ -789,6 +789,7 @@ static int rshim_pcie_mmap(rshim_pcie_t *dev, bool enable)
  */
 void rshim_pcie_check(rshim_backend_t *bd)
 {
+  rshim_pcie_t *dev = container_of(bd, rshim_pcie_t, bd);
   rshim_pcie_intr_info_t info = {.word = 0};
   int rc;
 
@@ -796,10 +797,20 @@ void rshim_pcie_check(rshim_backend_t *bd)
 
   rc = bd->read_rshim(bd, RSHIM_CHANNEL, bd->regs->scratchpad6,
                       &info.word, RSHIM_REG_SIZE_8B);
-  if (!rc && !RSHIM_BAD_CTRL_REG(info.word) && !info.pcie) {
-    info.pcie = 1;
-    bd->write_rshim(bd, RSHIM_CHANNEL, bd->regs->scratchpad6,
-                    info.word, RSHIM_REG_SIZE_8B);
+  if (!rc && !RSHIM_BAD_CTRL_REG(info.word)) {
+    /*
+     * If START was missed, an idle SP6 ends the previous REQUEST.
+     * Drop mode can return a synthetic zero without reading hardware.
+     */
+    if (!bd->drop_mode && info.rst_type == RSHIM_PCIE_RST_TYPE_NONE &&
+        info.rst_state == RSHIM_PCIE_RST_STATE_NONE)
+      dev->rst_last_state = -1;
+
+    if (!info.pcie) {
+      info.pcie = 1;
+      bd->write_rshim(bd, RSHIM_CHANNEL, bd->regs->scratchpad6,
+                      info.word, RSHIM_REG_SIZE_8B);
+    }
   }
 
   pthread_mutex_unlock(&bd->mutex);
