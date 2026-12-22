@@ -796,9 +796,11 @@ static int rshim_pcie_mmap(rshim_pcie_t *dev, bool enable)
  */
 void rshim_pcie_check(rshim_backend_t *bd)
 {
+  rshim_pcie_t *dev = container_of(bd, rshim_pcie_t, bd);
   rshim_pcie_intr_info_t info = {.word = 0};
   rshim_pcie_intr_info_t again = {.word = 0};
   rsh_scratchpad3_t sp3 = {.word = 0};
+  bool clear_reset_state;
   int rc;
 
   pthread_mutex_lock(&bd->mutex);
@@ -811,7 +813,18 @@ void rshim_pcie_check(rshim_backend_t *bd)
 
   rc = bd->read_rshim(bd, RSHIM_CHANNEL, bd->regs->scratchpad6,
                       &info.word, RSHIM_REG_SIZE_8B);
-  if (rc || RSHIM_BAD_CTRL_REG(info.word) || info.pcie)
+  if (rc || RSHIM_BAD_CTRL_REG(info.word))
+    goto out;
+
+  /*
+   * If START was missed, idle SP6 ends the previous REQUEST even when
+   * the PCIe flag is already set. Reject synthetic zeros in drop mode
+   * and validate the sample against bfdump before clearing the cache.
+   */
+  clear_reset_state = dev->rst_last_state != -1 && !bd->drop_mode &&
+                      info.rst_type == RSHIM_PCIE_RST_TYPE_NONE &&
+                      info.rst_state == RSHIM_PCIE_RST_STATE_NONE;
+  if (info.pcie && !clear_reset_state)
     goto out;
 
   rc = bd->read_rshim(bd, RSHIM_CHANNEL, bd->regs->scratchpad3,
@@ -825,9 +838,14 @@ void rshim_pcie_check(rshim_backend_t *bd)
   if (rc || RSHIM_BAD_CTRL_REG(again.word) || again.word != info.word)
     goto out;
 
-  info.pcie = 1;
-  bd->write_rshim(bd, RSHIM_CHANNEL, bd->regs->scratchpad6,
-                  info.word, RSHIM_REG_SIZE_8B);
+  if (clear_reset_state)
+    dev->rst_last_state = -1;
+
+  if (!info.pcie) {
+    info.pcie = 1;
+    bd->write_rshim(bd, RSHIM_CHANNEL, bd->regs->scratchpad6,
+                    info.word, RSHIM_REG_SIZE_8B);
+  }
 
 out:
   pthread_mutex_unlock(&bd->mutex);
