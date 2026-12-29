@@ -2221,21 +2221,35 @@ rshim_backend_t *rshim_find_by_dev(void *dev)
   return NULL;
 }
 
+/*
+ * Run the access check with bd->mutex held. It also needs the global lock,
+ * which comes before bd->mutex. If that one is busy, release bd->mutex while
+ * waiting for it.
+ */
+static int rshim_access_check_locked(rshim_backend_t *bd)
+{
+  int rc;
+
+  if (rshim_trylock()) {
+    pthread_mutex_unlock(&bd->mutex);
+    rshim_lock();
+    pthread_mutex_lock(&bd->mutex);
+  }
+  rc = rshim_access_check(bd);
+  rshim_unlock();
+
+  return rc;
+}
+
 int rshim_set_drop_mode(rshim_backend_t *bd, int value)
 {
-  int has_bd_lock;
   int old_value;
   int rt = 0;
 
-  has_bd_lock = !pthread_mutex_trylock(&bd->mutex);
-
   old_value = (int)bd->drop_mode;
   value = !!value;
-  if (value == old_value) {
-    if (has_bd_lock)
-      pthread_mutex_unlock(&bd->mutex);
+  if (value == old_value)
     return 0;
-  }
 
   bd->drop_mode = 0;
   if (bd->enable_device && bd->enable_device(bd, value ? false : true))
@@ -2248,24 +2262,14 @@ int rshim_set_drop_mode(rshim_backend_t *bd, int value)
   else
     rshim_fifo_sync(bd, true);
 
-  if (has_bd_lock)
-    pthread_mutex_unlock(&bd->mutex);
-
   /*
    * Check if another endpoint driver has already attached to the
    * same rshim device before enabling it.
    */
-  if (!bd->drop_mode) {
-    rshim_lock();
-    has_bd_lock = !pthread_mutex_trylock(&bd->mutex);
-    if (rshim_access_check(bd)) {
-      RSHIM_WARN("rshim%d is not accessible\n", bd->index);
-      bd->drop_mode = 1;
-      rt = -EACCES;
-    }
-    if (has_bd_lock)
-      pthread_mutex_unlock(&bd->mutex);
-    rshim_unlock();
+  if (!bd->drop_mode && rshim_access_check_locked(bd)) {
+    RSHIM_WARN("rshim%d is not accessible\n", bd->index);
+    bd->drop_mode = 1;
+    rt = -EACCES;
   }
 
   return rt;
@@ -2286,10 +2290,10 @@ static int rshim_check_locked_mode(rshim_backend_t *bd)
     return (value == BF3_RSH_SECURE_NIC_MODE_MAGIC_NUM) ? 1 : 0;
 }
 
+/* Called with bd->mutex held. */
 static int rshim_update_locked_mode(rshim_backend_t *bd)
 {
   int locked_mode;
-  int has_bd_lock;
 
   /* Only do this for PCIE. */
   if (bd->type != RSH_BACKEND_PCIE)
@@ -2299,11 +2303,7 @@ static int rshim_update_locked_mode(rshim_backend_t *bd)
   if (bd->is_booting)
     return 0;
 
-  has_bd_lock = !pthread_mutex_trylock(&bd->mutex);
-
   locked_mode = rshim_check_locked_mode(bd);
-  if (has_bd_lock)
-    pthread_mutex_unlock(&bd->mutex);
   if (locked_mode < 0)
     return -EIO;
 
@@ -2319,12 +2319,7 @@ static int rshim_update_locked_mode(rshim_backend_t *bd)
     if (!locked_mode) {
       int rt;
 
-      rshim_lock();
-      has_bd_lock = !pthread_mutex_trylock(&bd->mutex);
-      rt = rshim_access_check(bd); 
-      if (has_bd_lock)
-        pthread_mutex_unlock(&bd->mutex);
-      rshim_unlock();
+      rt = rshim_access_check_locked(bd);
       if (rt) {
         RSHIM_INFO("rshim%d attached by another device. Entering Drop Mode\n",
             bd->index);
@@ -2481,7 +2476,11 @@ static void rshim_timer_func(rshim_backend_t *bd) {
     rshim_work_signal(bd);
 
     /* Piggy-back the keepalive update for locked mode update as well */
-    rshim_update_locked_mode(bd);
+    if (bd->type == RSH_BACKEND_PCIE) {
+      pthread_mutex_lock(&bd->mutex);
+      rshim_update_locked_mode(bd);
+      pthread_mutex_unlock(&bd->mutex);
+    }
   }
 
 #ifdef __linux__

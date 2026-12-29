@@ -694,7 +694,7 @@ int rshim_access_check(rshim_backend_t *bd);
 /* Sync up with the peer side. */
 int rshim_fifo_sync(rshim_backend_t *bd, bool drop_rx);
 
-/* Enable or disable drop mode */
+/* Enable or disable drop mode. Called with bd->mutex held. */
 int rshim_set_drop_mode(rshim_backend_t *bd, int value);
 
 /* Run rshim command mode. */
