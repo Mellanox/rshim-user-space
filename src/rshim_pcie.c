@@ -70,6 +70,7 @@
  * Timeout (ms) for waiting on the interrupt eventfd/uio fd. On timeout the
  * thread polls scratchpad6 directly so the NIC/DPU reset handshake can
  * complete even when the INTx interrupt is not delivered under VFIO/UIO.
+ * Must stay well below the 1 second firmware waits for the first reply.
  * Kept well above the ~30ms that keeps rshim_pcie_intr() under the
  * RSHIM_PCIE_NIC_IRQ_RATE per-second flood guard.
  */
@@ -217,6 +218,12 @@ typedef struct {
    */
   int rst_last_state;
 
+  /* INTx still needs to be unmasked, after an event or a failed attempt. */
+  bool intr_masked;
+
+  /* The last attempt to unmask INTx failed and was logged. */
+  bool intr_failed;
+
   /* Last irq time */
   time_t last_intr_time;
 
@@ -316,6 +323,8 @@ static void rshim_pcie_mmap_release(rshim_pcie_t *dev)
 {
   volatile void *ptr;
   rshim_pcie_enable_irq(dev, false);
+  dev->intr_masked = false;
+  dev->intr_failed = false;
 
   ptr = dev->rshim_regs;
   if (ptr) {
@@ -463,13 +472,12 @@ static int rshim_pcie_enable_irq(rshim_pcie_t *dev, bool enable)
 
   if (dev->mmap_mode == RSHIM_PCIE_MMAP_UIO) {
     reg = rshim_pci_read_word(dev, PCI_COMMAND);
-    if (reg != 0xFFFF) {
-      if (enable && (reg & PCI_COMMAND_DISABLE_INTx))
-        rshim_pci_write_word(dev, PCI_COMMAND, reg & ~PCI_COMMAND_DISABLE_INTx);
-      else if (!enable && !(reg & PCI_COMMAND_DISABLE_INTx))
-        rshim_pci_write_word(dev, PCI_COMMAND, reg | PCI_COMMAND_DISABLE_INTx);
-    }
-    return 0;
+    if (reg == 0xFFFF)
+      return -1;
+    if (enable == !(reg & PCI_COMMAND_DISABLE_INTx))
+      return 0;
+    len = rshim_pci_write_word(dev, PCI_COMMAND, reg ^ PCI_COMMAND_DISABLE_INTx);
+    return (len == sizeof(reg)) ? 0 : -1;
   } else if (dev->mmap_mode != RSHIM_PCIE_MMAP_VFIO) {
     return 0;
   }
@@ -506,7 +514,8 @@ static int rshim_pcie_enable_irq(rshim_pcie_t *dev, bool enable)
 
   ret = ioctl(dev->device_fd, VFIO_DEVICE_SET_IRQS, irq_set);
   if (ret) {
-    RSHIM_ERR("rshim%d failed to enable INTx\n", dev->bd.index);
+    if (!dev->intr_failed)
+      RSHIM_ERR("rshim%d failed to enable INTx\n", dev->bd.index);
     return -1;
   }
 
@@ -522,12 +531,25 @@ static int rshim_pcie_enable_irq(rshim_pcie_t *dev, bool enable)
 
     ret = ioctl(dev->device_fd, VFIO_DEVICE_SET_IRQS, irq_set);
     if (ret) {
-      RSHIM_ERR("rshim%d failed to unmask INTx\n", dev->bd.index);
+      if (!dev->intr_failed)
+        RSHIM_ERR("rshim%d failed to unmask INTx\n", dev->bd.index);
       return -1;
     }
   }
 
   return 0;
+}
+
+/*
+ * Unmask INTx, with bd->mutex held. If it fails, for example while the device
+ * is off the bus, intr_masked makes the interrupt thread try again.
+ */
+static void rshim_pcie_unmask_irq(rshim_pcie_t *dev)
+{
+  dev->intr_masked = rshim_pcie_enable_irq(dev, true) != 0;
+  if (dev->intr_masked && !dev->intr_failed)
+    RSHIM_WARN("rshim%d INTx is still masked, trying again\n", dev->bd.index);
+  dev->intr_failed = dev->intr_masked;
 }
 
 /* Memory map over VFIO. */
@@ -685,10 +707,10 @@ static int rshim_pcie_mmap_vfio(rshim_pcie_t *dev)
         RSHIM_WARN("Unable to get vfio IRQ\n");
       } else {
         if (dev->intr_fd < 0)
-          dev->intr_fd = eventfd(0, EFD_CLOEXEC);
+          dev->intr_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
         dev->intr_len = sizeof(uint64_t);
         if (dev->intr_fd >= 0)
-          rshim_pcie_enable_irq(dev, true);
+          rshim_pcie_unmask_irq(dev);
       }
     }
   }
@@ -756,9 +778,9 @@ static int rshim_pcie_mmap_uio(rshim_pcie_t *dev)
     __sync_synchronize();
     close(dev->intr_fd);
   }
-  dev->intr_fd = open(devname, O_RDWR);
+  dev->intr_fd = open(devname, O_RDWR | O_NONBLOCK);
   dev->intr_len = sizeof(uint32_t);
-  rshim_pcie_enable_irq(dev, true);
+  rshim_pcie_unmask_irq(dev);
 
   return 0;
 }
@@ -851,12 +873,82 @@ out:
   pthread_mutex_unlock(&bd->mutex);
 }
 
-static void rshim_pcie_intr(rshim_pcie_t *dev)
+/*
+ * Check SP6 for a reset request that nobody has answered, without INTx.
+ * Called with bd->mutex held.
+ *
+ * INTx can be gone before this driver sees it. With the RShim PF passed
+ * through to a VM, the hypervisor can mask INTx first. Firmware deasserts
+ * INTx and clears PCI_STATUS.INTx on that, but SP6 still holds the request.
+ *
+ * Firmware writes a whole new word for REQUEST and START, with rst_reply and
+ * all the reserved bits cleared. An empty reply therefore means the request
+ * is still waiting. bfdump can leave log text in SP6, so reject any other bit
+ * pattern and take the word only if SP3 is idle and SP6 did not change.
+ */
+static bool rshim_pcie_rst_pending(rshim_pcie_t *dev,
+                                   rshim_pcie_intr_info_t *info)
+{
+  rshim_pcie_intr_info_t expected = {.word = 0};
+  rshim_pcie_intr_info_t again = {.word = 0};
+  rshim_backend_t *bd = &dev->bd;
+  rsh_scratchpad3_t sp3 = {.word = 0};
+  int rc;
+
+  rc = bd->read_rshim(bd, RSHIM_CHANNEL, bd->regs->scratchpad6,
+                      &info->word, RSHIM_REG_SIZE_8B);
+  if (rc || RSHIM_BAD_CTRL_REG(info->word))
+    return false;
+
+  if (info->rst_type != RSHIM_PCIE_RST_TYPE_NIC_RESET &&
+      info->rst_type != RSHIM_PCIE_RST_TYPE_DPU_RESET)
+    return false;
+
+  /*
+   * Firmware sends START to any driver that is there at that time, and resets
+   * the card even without an answer. So take START even if this process has
+   * not seen the REQUEST, for example after a restart.
+   */
+  if (info->rst_state != RSHIM_PCIE_RST_STATE_REQUEST &&
+      info->rst_state != RSHIM_PCIE_RST_STATE_START)
+    return false;
+
+  /* No reply and no reserved bits. */
+  expected.rst_state = info->rst_state;
+  expected.rst_downtime = info->rst_downtime;
+  expected.rst_type = info->rst_type;
+  expected.pcie = info->pcie;
+  if (info->word != expected.word)
+    return false;
+
+  rc = bd->read_rshim(bd, RSHIM_CHANNEL, bd->regs->scratchpad3,
+                      &sp3.word, RSHIM_REG_SIZE_8B);
+  if (rc || RSHIM_BAD_CTRL_REG(sp3.word) ||
+      sp3.dbg_cmd != RSH_DBG_CMD_NONE)
+    return false;
+
+  rc = bd->read_rshim(bd, RSHIM_CHANNEL, bd->regs->scratchpad6,
+                      &again.word, RSHIM_REG_SIZE_8B);
+  return !rc && again.word == info->word;
+}
+
+/*
+ * Handle a reset request. <intx> is false when no interrupt is pending and
+ * SP6 is only being polled.
+ */
+static void rshim_pcie_intr(rshim_pcie_t *dev, bool intx)
 {
   rshim_pcie_intr_info_t info = {.word = 0};
   rshim_backend_t *bd = &dev->bd;
   int rc, drop_mode, delay;
   time_t t;
+
+  if (!intx) {
+    pthread_mutex_lock(&bd->mutex);
+    if (!rshim_pcie_rst_pending(dev, &info))
+      goto intr_done;
+    goto handle_reset;
+  }
 
   /* Add some protection for interrupt flooding. */
   time(&t);
@@ -889,13 +981,18 @@ static void rshim_pcie_intr(rshim_pcie_t *dev)
    * This handler can be entered more than once for the same request (e.g. the
    * INTx stays asserted until the reply is written). Act only on an actual FW
    * state transition: re-writing the reply on every entry would clobber the
-   * FW-owned (RO) rst_state field and stall the handshake.
+   * FW-owned (RO) rst_state field and stall the handshake. A repeated state
+   * without a reply is a new request, not another entry for the old one.
    */
-  if ((int)info.rst_state == dev->rst_last_state)
+  if ((int)info.rst_state == dev->rst_last_state &&
+      !rshim_pcie_rst_pending(dev, &info))
     goto intr_done;
+
+handle_reset:
   dev->rst_last_state = info.rst_state;
 
-  RSHIM_INFO("rshim%d receive interrupt for %s reset\n", bd->index,
+  RSHIM_INFO("rshim%d receive %s for %s reset\n", bd->index,
+    intx ? "interrupt" : "polled request",
     (info.rst_type == RSHIM_PCIE_RST_TYPE_NIC_RESET) ? "NIC" :
     ((info.rst_type == RSHIM_PCIE_RST_TYPE_DPU_RESET) ? "DPU" : ""));
 
@@ -951,10 +1048,19 @@ static void rshim_pcie_intr(rshim_pcie_t *dev)
   }
 
   if (!bd->drop_mode)
-    rshim_pcie_enable_irq(dev, true);
+    rshim_pcie_unmask_irq(dev);
 
 intr_done:
-    pthread_mutex_unlock(&bd->mutex);
+  /*
+   * The event for a request can arrive after polling has answered it. There
+   * is nothing to handle then, but INTx still needs to be unmasked. Leave it
+   * masked while it is asserted, so that it does not fire again. This also
+   * repeats an attempt that failed.
+   */
+  if (dev->intr_masked && !bd->drop_mode &&
+      !(rshim_pci_read_word(dev, PCI_STATUS) & PCI_STATUS_INTx))
+    rshim_pcie_unmask_irq(dev);
+  pthread_mutex_unlock(&bd->mutex);
 }
 
 static void rshim_pcie_intr_poll(rshim_pcie_t *dev)
@@ -964,8 +1070,8 @@ static void rshim_pcie_intr_poll(rshim_pcie_t *dev)
   usleep(rshim_pcie_intr_poll_interval * 1000);
 
   reg = rshim_pci_read_word(dev, PCI_STATUS);
-  if ((reg != 0xFFFF) && (reg & PCI_STATUS_INTx))
-    rshim_pcie_intr(dev);
+  if (reg != 0xFFFF)
+    rshim_pcie_intr(dev, !!(reg & PCI_STATUS_INTx));
 }
 
 static void *rshim_pcie_intr_thread(void *arg)
@@ -974,6 +1080,7 @@ static void *rshim_pcie_intr_thread(void *arg)
   uint8_t intr_buf[16];
   struct pollfd pfd = {0};
   int rc, reset_seq;
+  bool intx, event;
   uint16_t reg;
 
   reset_seq = dev->intr_reset_seq;
@@ -991,11 +1098,10 @@ static void *rshim_pcie_intr_thread(void *arg)
      * Wait on the interrupt fd, but with a timeout. On some platforms the
      * NIC/DPU reset INTx is not delivered to the eventfd (INTx delivery in
      * VFIO/UIO mode depends on the platform/BIOS), so on timeout check the
-     * device's PCI_STATUS.INTx bit directly and process scratchpad6 only
-     * when an interrupt is actually pending. This matches the architecture
-     * where INTx gates SP6 processing, and it avoids touching scratchpad6
-     * while it is repurposed by other flows (e.g. bfdump), since no INTx is
-     * asserted then.
+     * device's PCI_STATUS.INTx bit directly. That bit can be clear too, so
+     * without it still answer a request that is waiting in scratchpad6. See
+     * rshim_pcie_rst_pending() for how that avoids other scratchpad6 users
+     * (e.g. bfdump).
      */
     pfd.fd = dev->intr_fd;
     pfd.events = POLLIN;
@@ -1007,17 +1113,31 @@ static void *rshim_pcie_intr_thread(void *arg)
       continue;
     }
 
-    if (rc > 0 && (pfd.revents & POLLIN)) {
-      /* Interrupt delivered on the eventfd. */
-      if (read(dev->intr_fd, intr_buf, dev->intr_len) == 0) {
-        sleep(1);
-        continue;
-      }
+    event = rc > 0 && (pfd.revents & POLLIN) &&
+            read(dev->intr_fd, intr_buf, dev->intr_len) == dev->intr_len;
+    if (event) {
+      /*
+       * Interrupt delivered on the eventfd. UIO and VFIO mask INTx for it. If
+       * the fd was just replaced, the event can be from either one, and an
+       * extra unmask does no harm.
+       */
+      pthread_mutex_lock(&dev->bd.mutex);
+      dev->intr_masked = true;
+      pthread_mutex_unlock(&dev->bd.mutex);
+      intx = true;
     } else {
-      /* Timeout: only proceed if INTx is asserted at the device. */
+      /*
+       * Timeout, or an fd that is ready without an event. A UIO fd stays that
+       * way once its device is unbound, so wait here instead of spinning.
+       */
+      if (rc > 0)
+        usleep(RSHIM_PCIE_INTR_POLL_TIMEOUT_MS * 1000);
+
+      /* Skip a device that is off the bus. */
       reg = rshim_pci_read_word(dev, PCI_STATUS);
-      if (reg == 0xFFFF || !(reg & PCI_STATUS_INTx))
+      if (reg == 0xFFFF)
         continue;
+      intx = !!(reg & PCI_STATUS_INTx);
     }
 
     __sync_synchronize();
@@ -1026,7 +1146,7 @@ static void *rshim_pcie_intr_thread(void *arg)
       continue;
     }
 
-    rshim_pcie_intr(dev);
+    rshim_pcie_intr(dev, intx);
   }
 
   return NULL;
